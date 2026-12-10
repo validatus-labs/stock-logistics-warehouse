@@ -1,0 +1,55 @@
+name: Stock picking stage regression tests on Odoo 19
+on:
+  push:
+    branches:
+      - "qa/stock-picking-stage-f2b2f746"
+permissions:
+  contents: read
+jobs:
+  odoo19:
+    if: github.repository == 'validatus-labs/stock-logistics-warehouse'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out the exact public test commit
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: f2b2f746116946ea3047899d74b8607d17cc7e83
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Verify proposed tree and isolate the addon
+        run: |
+          python3 - <<'PY'
+          import pathlib, subprocess, shutil
+          sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], text=True).strip()
+          assert sha == "f2b2f746116946ea3047899d74b8607d17cc7e83" and tree == "a2c2e27667719f41db582b5a1177ddf3a80ed3f7"
+          print("Candidate commit", sha, "tree", tree)
+          shutil.copytree("stock_picking_stage", "/tmp/qa-addons/stock_picking_stage")
+          PY
+      - name: Run the five tests on a fresh Odoo 19 database
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker network create qa-net
+          docker run -d --name qa-pg --network qa-net -e POSTGRES_DB=postgres -e POSTGRES_USER=odoo -e POSTGRES_PASSWORD=odoo postgres:16
+          docker pull odoo:19.0
+          docker image inspect --format '{{index .RepoDigests 0}}' odoo:19.0
+          docker exec qa-pg pg_isready -U odoo -d postgres
+          docker run --rm --network qa-net -e HOST=qa-pg -e USER=odoo -e PASSWORD=odoo -v /tmp/qa-addons:/mnt/extra-addons:ro odoo:19.0 odoo -d picking_stage_qa -i stock_picking_stage --test-enable --test-tags=/stock_picking_stage --without-demo=all --stop-after-init --log-level=test --max-cron-threads=0 2>&1 | tee /tmp/picking-stage.log
+          python3 - <<'PY'
+          import ast, pathlib, re
+          log = pathlib.Path("/tmp/picking-stage.log").read_text()
+          tree = ast.parse(pathlib.Path("stock_picking_stage/tests/test_stock_picking_stage.py").read_text())
+          expected = [n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name.startswith("test_")]
+          assert len(expected) == 5, expected
+          for test in expected:
+              assert "TestStockPickingStage." + test in log, "Missing test " + test
+              print("Executed", test)
+          assert re.search(r"0 failed, 0 error\(s\) of 5 tests", log), "Missing passing five-test summary"
+          PY
+      - name: Remove the isolated test database and network
+        if: always()
+        run: |
+          docker rm -fv qa-pg || true
+          docker network rm qa-net || true
